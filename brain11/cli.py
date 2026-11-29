@@ -153,27 +153,28 @@ def cmd_infer(rest: list[str]) -> int:
 
 
 def cmd_opencode(rest: list[str]) -> int:
+    """OpenCode V2 config (`providers` + `package` + `settings`, NOT V1 `provider`/`npm`/`options`)."""
     snippet = {
         "$schema": "https://opencode.ai/config.json",
-        "provider": {
+        "providers": {
             "brain": {
-                "npm": "@ai-sdk/openai-compatible",
                 "name": "Brain (local 33M edge)",
-                "options": {"baseURL": "http://127.0.0.1:8765/v1", "apiKey": "not-needed"},
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": "http://127.0.0.1:8765/v1", "apiKey": "not-needed"},
                 "models": {
-                    "brain": {"name": "Brain (3 x 10.8M)"},
-                    "brain11-coder": {"name": "Brain Coder (10.8M)"},
-                    "brain11-language": {"name": "Brain Language (10.8M, EN+UR)"},
-                    "brain11-agentic": {"name": "Brain Agentic (10.8M)"},
+                    "brain": {"name": "Brain (3 x 10.8M)", "modelID": "brain"},
+                    "brain11-coder": {"name": "Brain Coder (10.8M)", "modelID": "brain11-coder"},
+                    "brain11-language": {"name": "Brain Language (10.8M, EN+UR)", "modelID": "brain11-language"},
+                    "brain11-agentic": {"name": "Brain Agentic (10.8M)", "modelID": "brain11-agentic"},
                 },
             }
         },
         "model": "brain/brain",
     }
     print(json.dumps(snippet, indent=2))
-    print("\n# 1) start the API:   brain11 serve", file=sys.stderr)
-    print("# 2) paste into ~/.config/opencode/opencode.jsonc", file=sys.stderr)
-    print("# 3) select model 'brain' (or brain11-coder) as the coding agent", file=sys.stderr)
+    print("\n// 1) start the API:   brain11 serve", file=sys.stderr)
+    print("// 2) paste into ~/.config/opencode/opencode.jsonc", file=sys.stderr)
+    print("// 3) select model 'brain' (or brain11-coder); run /reload or `opencode service restart`", file=sys.stderr)
     return 0
 
 
