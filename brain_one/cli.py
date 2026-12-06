@@ -121,6 +121,9 @@ COMMANDS
   params            show parameter counts for the presets
   status            training status + last validation score of a run or checkpoint
   resume            continue training from the last checkpoint after a restart
+  start             start training for a run in the background
+  stop              stop a running training process (--run / --weights / --pid)
+  adopt             bring a standalone checkpoint under runs/
   smoke             forward/backward/generate sanity check
   train             train a model (resumable, atomic checkpoints)
   solve             propose -> verify -> repair on one task
@@ -175,9 +178,9 @@ def _pid_alive(pid):
 def cmd_status(args):
     from pathlib import Path
 
-    def checkpoint(path):
+    def checkpoint(path, fallback=True):
         path = Path(path)
-        if not path.exists() and path.with_name(path.stem + ".partial" + path.suffix).exists():
+        if fallback and not path.exists() and path.with_name(path.stem + ".partial" + path.suffix).exists():
             path = path.with_name(path.stem + ".partial" + path.suffix)
         if not path.exists():
             return None
@@ -210,9 +213,6 @@ def cmd_status(args):
     base = Path(args.out or "runs")
     runs = [base / args.run] if args.run else (
         sorted([p for p in base.iterdir() if p.is_dir()]) if base.exists() else [])
-    if not runs:
-        print("no runs in %s - create one with: python -m brain_one new --name <name>" % base)
-        return 1
     for run in runs:
         print("run: %s" % run.name)
         cfg_path = run / "config.json"
@@ -221,13 +221,23 @@ def cmd_status(args):
             meta = json.loads(cfg_path.read_text(encoding="utf-8"))
             print("  config:     preset=%s params=%s training=%s" % (
                 meta.get("preset"), format(meta.get("params", 0), ","), meta.get("training")))
-        show("final", checkpoint(run / "checkpoints" / "final.pt"))
-        show("partial", checkpoint(run / "checkpoints" / "final.partial.pt"))
+        show("final", checkpoint(run / "checkpoints" / "final.pt", fallback=False))
+        show("partial", checkpoint(run / "checkpoints" / "final.partial.pt", fallback=False))
         pid_file = run / "logs" / "train.pid"
         if pid_file.exists():
             pid = pid_file.read_text(encoding="utf-8").strip()
             print("  training:   %s (PID %s)" % ("RUNNING" if _pid_alive(pid) else "not running", pid))
         print("  last val:   %s" % (_last_val(run / "logs" / "train.log") or "none"))
+
+    loose = sorted(p for p in Path(".").glob("*.pt") if p.is_file())
+    if loose:
+        print("standalone checkpoints (pass --weights to inspect one):")
+        for p in loose:
+            show(p.name, checkpoint(p))
+    if not runs and not loose:
+        print("nothing found in %s or the current directory" % base)
+        print("create a run with: python -m brain_one new --name <name>")
+        return 1
     return 0
 
 
@@ -366,15 +376,138 @@ def cmd_resume(args):
     if jsonl:
         argv += ["--jsonl", jsonl]
 
-    if args.dry_run or (args.start and run_dir is None):
+    if args.dry_run:
         print(" ".join([sys.executable] + argv))
         return 0
-    if args.start and run_dir:
+    if args.start:
         from .wizard import spawn_training
-        spawn_training(argv, run_dir)
+        if run_dir:
+            spawn_training(argv, run_dir)
+        else:
+            w = Path(weights)
+            spawn_training(argv, log_path=w.with_suffix(".log"),
+                           pid_path=w.with_suffix(".pid"))
         return 0
     parsed = build_parser().parse_args(argv[2:])
     return parsed.fn(parsed)
+
+
+def _find_pids(needle):
+    """Find python PIDs whose command line contains `needle` (Windows)."""
+    import subprocess
+    if sys.platform != "win32":
+        return []
+    ps = ("Get-CimInstance Win32_Process -Filter \"name='python.exe'\" | "
+          "Where-Object { $_.CommandLine -like '*%s*' } | "
+          "Select-Object -ExpandProperty ProcessId" % needle.replace("'", "''"))
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=30)
+        return [int(x) for x in out.stdout.split() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def cmd_start(args):
+    args.start = True
+    return cmd_resume(args)
+
+
+def cmd_stop(args):
+    from pathlib import Path
+    pids = set()
+    if args.run:
+        pid_file = Path(args.out or "runs") / args.run / "logs" / "train.pid"
+        if not pid_file.exists():
+            print("no PID file for run %s" % args.run)
+            return 1
+        pids.add(int(pid_file.read_text(encoding="utf-8").strip()))
+    if args.weights:
+        w = Path(args.weights)
+        pid_file = w.with_suffix(".pid")
+        if pid_file.exists():
+            pids.add(int(pid_file.read_text(encoding="utf-8").strip()))
+        pids.update(_find_pids(w.name))
+    if args.pid:
+        pids.add(int(args.pid))
+    if not pids:
+        print("no training process found")
+        return 1
+    for pid in sorted(pids):
+        alive = _pid_alive(pid)
+        if args.dry_run:
+            print("would stop PID %d (%s)" % (pid, "running" if alive else "not running"))
+            continue
+        if not alive:
+            print("PID %d not running" % pid)
+            continue
+        import os
+        import signal
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print("stopped PID %d" % pid)
+        except Exception as e:
+            print("could not stop PID %d: %s" % (pid, e))
+    return 0
+
+
+def _add_resume_args(p):
+    p.add_argument("--run", default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--preset", default=None, choices=list(PRESETS))
+    p.add_argument("--corpus", default=None)
+    p.add_argument("--val-corpus", default=None)
+    p.add_argument("--jsonl", default=None)
+    p.add_argument("--steps", type=int, default=None)
+    p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--seq-len", type=int, default=None)
+    p.add_argument("--accum", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--save-every", type=int, default=None)
+    p.add_argument("--val-every", type=int, default=None)
+    p.add_argument("--weights", default=None)
+    p.add_argument("--start", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+
+
+def cmd_adopt(args):
+    """Bring a standalone checkpoint under runs/<name>/."""
+    import shutil
+    from pathlib import Path
+
+    from .wizard import scaffold
+
+    src = Path(args.weights)
+    if not src.exists():
+        print("no checkpoint at %s" % src)
+        return 1
+    run_dir = Path(args.out or "runs") / args.run
+    needle = src.name.replace(".partial", "")
+    pids = _find_pids(needle)
+    if pids and not args.force:
+        print("checkpoint is in use by PID(s) %s - stop training first or use --force" % pids)
+        return 1
+    if run_dir.exists() and not args.force:
+        print("run %s already exists (use --force)" % run_dir)
+        return 1
+    if not run_dir.exists():
+        scaffold(args.run, preset=args.preset, train_type=args.train, out_dir=args.out)
+    target = run_dir / "checkpoints" / (
+        "final.partial.pt" if ".partial." in src.name else "final.pt")
+    if args.move:
+        shutil.move(str(src), str(target))
+    else:
+        shutil.copy2(str(src), str(target))
+    if args.log:
+        log_src = Path(args.log)
+        if log_src.exists():
+            (run_dir / "logs" / "train.log").write_text(
+                log_src.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+    print("adopted %s -> %s" % (src, target))
+    print("  status: python -m brain_one status --run %s" % args.run)
+    print("  resume: python -m brain_one resume --run %s --start" % args.run)
+    return 0
 
 
 def build_parser():
@@ -475,25 +608,32 @@ def build_parser():
     p.add_argument("--log", default=None)
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("resume", help="continue training after a restart")
+    for name, fn, helptext in (
+        ("resume", cmd_resume, "continue training after a restart"),
+        ("start", cmd_start, "start training for a run in the background"),
+    ):
+        p = sub.add_parser(name, help=helptext)
+        _add_resume_args(p)
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("stop", help="stop a running training process")
     p.add_argument("--run", default=None)
     p.add_argument("--out", default=None)
-    p.add_argument("--preset", default=None, choices=list(PRESETS))
-    p.add_argument("--corpus", default=None)
-    p.add_argument("--val-corpus", default=None)
-    p.add_argument("--jsonl", default=None)
-    p.add_argument("--steps", type=int, default=None)
-    p.add_argument("--batch", type=int, default=None)
-    p.add_argument("--seq-len", type=int, default=None)
-    p.add_argument("--accum", type=int, default=None)
-    p.add_argument("--lr", type=float, default=None)
-    p.add_argument("--save-every", type=int, default=None)
-    p.add_argument("--val-every", type=int, default=None)
     p.add_argument("--weights", default=None)
-    p.add_argument("--start", action="store_true")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--pid", type=int, default=None)
     p.add_argument("--dry-run", action="store_true")
-    p.set_defaults(fn=cmd_resume)
+    p.set_defaults(fn=cmd_stop)
+
+    p = sub.add_parser("adopt", help="bring a standalone checkpoint under runs/")
+    p.add_argument("--weights", required=True)
+    p.add_argument("--run", required=True)
+    p.add_argument("--out", default=None)
+    p.add_argument("--preset", default=DEFAULT_PRESET, choices=list(PRESETS))
+    p.add_argument("--train", default="pretrain", choices=["pretrain", "sft", "rft"])
+    p.add_argument("--log", default=None)
+    p.add_argument("--move", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_adopt)
     return ap
 
 

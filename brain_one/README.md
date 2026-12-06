@@ -68,6 +68,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8766/generate `
 | `params` | parameter counts for the presets (with the active vocab) |
 | `status` | training status + last validation score of a run or checkpoint |
 | `resume` | continue training from the last checkpoint after a restart |
+| `start` | start training for a run in the background |
+| `stop` | stop a running training process (`--run`, `--weights` or `--pid`) |
+| `adopt` | bring a standalone checkpoint under `runs/<name>/` |
 | `smoke` | forward/backward/generate sanity check |
 | `train` | train a model; resumable with `--resume`, atomic checkpoints |
 | `solve` | one task through propose -> verify -> repair |
@@ -144,6 +147,21 @@ running it. For a standalone checkpoint:
 python -m brain_one resume --weights brain_one_v2.pt --preset b1-30m `
   --corpus data/brain_one_pretrain.txt --val-corpus data/brain_one_val.txt
 ```
+
+## Start / stop / adopt
+
+```powershell
+python -m brain_one start --run mybrain            # launch in the background
+python -m brain_one stop --run mybrain             # stop it
+python -m brain_one stop --weights myrun.pt --dry-run   # show matching PIDs only
+
+# bring a loose checkpoint under runs/ (copy, or --move)
+python -m brain_one adopt --weights myrun.partial.pt --run myrun --preset b1-30m --move
+```
+
+`adopt` creates the run folder (config, `infer.py`, `api.py`), places the
+checkpoint as `checkpoints/final.pt` or `final.partial.pt`, and can import the
+training log. `status`, `resume`, `start` and `stop` then work on it by name.
 
 ## Evaluation
 

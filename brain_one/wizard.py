@@ -126,16 +126,21 @@ def _train_args(preset, train_type, run_dir, steps):
              "--val-every", str(t["val_every"]), "--weights", str(ckpt)])
 
 
-def spawn_training(args, run_dir, python_exe=None, log=print):
-    """Start a training command in the background, logging into the run folder."""
+def spawn_training(args, run_dir=None, python_exe=None, log=print,
+                   log_path=None, pid_path=None):
+    """Start a training command in the background, logging to a file."""
     py = python_exe or sys.executable
-    log_path = run_dir / "logs" / "train.log"
+    if log_path is None:
+        log_path = run_dir / "logs" / "train.log"
+        pid_path = run_dir / "logs" / "train.pid"
+    log_path = Path(log_path)
+    pid_path = Path(pid_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     with open(log_path, "ab") as fh:
         p = subprocess.Popen([py] + args, cwd=str(ROOT), stdout=fh,
                              stderr=subprocess.STDOUT, creationflags=flags)
-    (run_dir / "logs" / "train.pid").write_text(str(p.pid), encoding="utf-8")
+    pid_path.write_text(str(p.pid), encoding="utf-8")
     log("  started training: PID %d -> %s" % (p.pid, log_path))
     return p.pid
 
