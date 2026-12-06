@@ -451,16 +451,16 @@ def cmd_resume(args):
         argv += ["--jsonl", jsonl]
 
     if args.dry_run:
-        print(" ".join([sys.executable] + argv))
+        print(" ".join([args.python or sys.executable] + argv))
         return 0
     if args.start:
         from .wizard import spawn_training
         if run_dir:
-            spawn_training(argv, run_dir)
+            spawn_training(argv, run_dir, python_exe=args.python)
         else:
             w = Path(weights)
             spawn_training(argv, log_path=w.with_suffix(".log"),
-                           pid_path=w.with_suffix(".pid"))
+                           pid_path=w.with_suffix(".pid"), python_exe=args.python)
         return 0
     parsed = build_parser().parse_args(argv[2:])
     return parsed.fn(parsed)
@@ -540,6 +540,7 @@ def _add_resume_args(p):
     p.add_argument("--save-every", type=int, default=None)
     p.add_argument("--val-every", type=int, default=None)
     p.add_argument("--weights", default=None)
+    p.add_argument("--python", default=None, help="interpreter to use when spawning (e.g. a CUDA-enabled one)")
     p.add_argument("--start", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--dry-run", action="store_true")

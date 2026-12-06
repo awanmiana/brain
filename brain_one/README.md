@@ -135,6 +135,10 @@ Training stops when the machine restarts. The last saved checkpoint is
 ```powershell
 python -m brain_one status                 # what exists, last val score
 python -m brain_one resume --run mybrain --start
+
+# GPU: point --python at an interpreter with CUDA torch
+python -m brain_one resume --run mybrain --start `
+  --python "C:\Users\zubair\AppData\Local\Programs\Python\Python313\python.exe"
 ```
 
 `resume --run` reads the run's `config.json` (including training
