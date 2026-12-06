@@ -122,15 +122,43 @@ claim is measured, not asserted.
 |---|---|---|
 | 0 | frozen harness + honest baseline table | **done** - `target.py`, `check-refs` green |
 | 1 | verified data engine (10M+ samples) | **started** - `data_engine.py`; needs repo mining + more specs |
-| 2 | 30M proposer trained | **pipeline ready** - CPU smoke run done; needs GPU run |
+| 2 | 30M proposer trained | **done** - `runs/brain-one-v2` (33.7M, 4000 steps); overfits after step 2000 |
 | 3 | verifier + repair + best-of-N | **done** - `loop.py` exercised end-to-end |
-| 4 | beat Qwen3.5-2B one-shot on the suite | not yet - needs trained weights + Ollama |
+| 4 | beat Qwen3.5-2B one-shot on the suite | **measured - not yet**: 3/12 vs 7/12 one-shot |
 | 5 | test synthesis / mutation | not started |
 | 6 | tool-call + agentic suites | not started |
 | 7 | lattice QA + abstention suite | not started |
 
+## Measured results and next steps (2026-12-06)
+
+`runs/brain-one-v2` - 33.7M params, 8K BPE, 7.9M train tokens, 4,000 steps:
+
+| metric | value |
+|---|---|
+| best val | **PPL 14.50 at step 2000** |
+| val at step 4000 | PPL 23.27 (overfit after 2000) |
+| BrainOne one-shot (12 hidden-test tasks) | 3/12 (25%) |
+| BrainOne + verifier/repair | 4/12 (33%) |
+| Qwen3.5-2B one-shot | 7/12 (58%) |
+| Qwen3.5-2B + the same scaffold | 10/12 (83%) |
+
+Verdict: it does not beat Qwen3.5-2B yet. What would move it most, in order:
+
+1. **Keep the best checkpoint by validation** (and early-stop) - step 2000 was
+   clearly better than step 4000; the trainer currently overwrites the only
+   checkpoint, so the best weights were lost.
+2. **More and more diverse verified data** - the 7.9M-token corpus is still
+   small; mine repos, generate verified tasks, grow the spec pool.
+3. **Rejection-sampling fine-tuning** (`rft`) on the verified task pool - keep
+   only samples that pass tests, then fine-tune on them.
+4. **More inference compute in the loop** - `--n 16-32` and 2-3 repair rounds;
+   this benchmark used `n=4, rounds=1`.
+
+After each change, re-run `python -m brain_one bench --weights <ckpt> --limit 12`
+and compare against the table above. No win is claimed without it.
+
 ## Environment note
 
-This machine is Python 3.9.9 with CPU-only torch 2.3.1. The pipeline runs here,
-but a real 30M training run needs a CUDA GPU (or days of CPU). The code is
-written to use CUDA automatically when available.
+The default `python` on this machine is 3.9 with CPU-only torch; Python 3.13 has
+torch with CUDA (RTX 3050). Use `--python <path>` with `start`/`resume`, or run
+the command with that interpreter. Training and inference otherwise run on CPU.
