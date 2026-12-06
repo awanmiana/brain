@@ -163,6 +163,10 @@ def _last_val(log_path):
     for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
         if "[val]" in line:
             last = line.strip()
+    m = re.search(r"\[val\]\s+step\s+(\d+)\s+loss=([\d.]+)\s+ppl=([\d.]+)", last)
+    if m:
+        return "step %s   loss %s   ppl %s" % (
+            format(int(m.group(1)), ","), m.group(2), m.group(3))
     return last
 
 
@@ -173,6 +177,36 @@ def _pid_alive(pid):
         return True
     except Exception:
         return False
+
+
+def _table(headers, rows, aligns=None):
+    widths = [len(str(h)) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(str(cell)))
+    aligns = aligns or ["l"] * len(headers)
+
+    def render(cells):
+        out = []
+        for cell, width, align in zip(cells, widths, aligns):
+            cell = str(cell)
+            out.append(cell.rjust(width) if align == "r" else cell.ljust(width))
+        return "| " + " | ".join(out) + " |"
+
+    sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+    lines = [sep, render(headers), sep]
+    lines.extend(render(row) for row in rows)
+    lines.append(sep)
+    return "\n".join(lines)
+
+
+def _fmt_time(ts):
+    import time
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def _fmt_step(step):
+    return format(step, ",") if isinstance(step, int) else str(step)
 
 
 def cmd_status(args):
@@ -194,49 +228,87 @@ def cmd_status(args):
             pass
         return info
 
-    def show(label, ck):
-        if not ck:
-            print("  %-10s none" % label)
-            return
-        import time
-        print("  %-10s step=%-6s %6.1f MB  %s" % (
-            label, ck["step"], ck["mb"],
-            time.strftime("%Y-%m-%d %H:%M", time.localtime(ck["mtime"]))))
+    title = "BrainOne status"
+    print(title)
+    print("=" * len(title))
 
     if args.weights:
-        print("model: %s" % args.weights)
-        show("checkpoint", checkpoint(args.weights))
+        ck = checkpoint(args.weights)
+        if not ck:
+            print("\nNo checkpoint found at %s" % args.weights)
+            return 1
+        print("\nCheckpoint: %s" % ck["path"].name)
+        print(_table(["field", "value"], [
+            ["step", _fmt_step(ck["step"])],
+            ["size", "%.1f MB" % ck["mb"]],
+            ["saved", _fmt_time(ck["mtime"])],
+        ]))
         if args.log:
-            print("  last val:  %s" % (_last_val(args.log) or "none"))
+            print("\nLast validation: %s" % (_last_val(args.log) or "none"))
         return 0
 
     base = Path(args.out or "runs")
     runs = [base / args.run] if args.run else (
         sorted([p for p in base.iterdir() if p.is_dir()]) if base.exists() else [])
     for run in runs:
-        print("run: %s" % run.name)
+        print("\nRun: %s" % run.name)
+        meta, t = {}, {}
         cfg_path = run / "config.json"
         if cfg_path.exists():
             import json
             meta = json.loads(cfg_path.read_text(encoding="utf-8"))
-            print("  config:     preset=%s params=%s training=%s" % (
-                meta.get("preset"), format(meta.get("params", 0), ","), meta.get("training")))
-        show("final", checkpoint(run / "checkpoints" / "final.pt", fallback=False))
-        show("partial", checkpoint(run / "checkpoints" / "final.partial.pt", fallback=False))
+            t = meta.get("training_args", {})
+            print(_table(["field", "value"], [
+                ["preset", meta.get("preset", "-")],
+                ["parameters", format(meta.get("params", 0), ",")],
+                ["training", meta.get("training", "-")],
+            ]))
+        final = checkpoint(run / "checkpoints" / "final.pt", fallback=False)
+        partial = checkpoint(run / "checkpoints" / "final.partial.pt", fallback=False)
+        best = final or partial
+        state = "stopped"
         pid_file = run / "logs" / "train.pid"
         if pid_file.exists():
             pid = pid_file.read_text(encoding="utf-8").strip()
-            print("  training:   %s (PID %s)" % ("RUNNING" if _pid_alive(pid) else "not running", pid))
-        print("  last val:   %s" % (_last_val(run / "logs" / "train.log") or "none"))
+            if _pid_alive(pid):
+                state = "running (PID %s)" % pid
+        if best and isinstance(best["step"], int) and t.get("steps"):
+            progress = "%s / %s steps (%.1f%%)" % (
+                format(best["step"], ","), format(t["steps"], ","),
+                100.0 * best["step"] / t["steps"])
+        elif best:
+            progress = "step %s" % _fmt_step(best["step"])
+        else:
+            progress = "-"
+        print(_table(["status", "value"], [
+            ["state", state],
+            ["progress", progress],
+            ["last val", _last_val(run / "logs" / "train.log") or "none"],
+        ]))
+        rows = []
+        for label, ck in (("final", final), ("partial", partial)):
+            if ck:
+                rows.append([label, _fmt_step(ck["step"]), "%.1f MB" % ck["mb"],
+                             _fmt_time(ck["mtime"])])
+            else:
+                rows.append([label, "-", "-", "-"])
+        print(_table(["checkpoint", "step", "size", "saved"], rows,
+                     ["l", "r", "r", "l"]))
 
     loose = sorted(p for p in Path(".").glob("*.pt") if p.is_file())
     if loose:
-        print("standalone checkpoints (pass --weights to inspect one):")
+        print("\nStandalone checkpoints (inspect with --weights <file>)")
+        rows = []
         for p in loose:
-            show(p.name, checkpoint(p))
+            ck = checkpoint(p)
+            rows.append([p.name, _fmt_step(ck["step"]) if ck else "-",
+                         "%.1f MB" % ck["mb"] if ck else "-",
+                         _fmt_time(ck["mtime"]) if ck else "-"])
+        print(_table(["file", "step", "size", "saved"], rows,
+                     ["l", "r", "r", "l"]))
     if not runs and not loose:
-        print("nothing found in %s or the current directory" % base)
-        print("create a run with: python -m brain_one new --name <name>")
+        print("\nNothing found in %s or the current directory." % base)
+        print("Create a run with: python -m brain_one new --name <name>")
         return 1
     return 0
 
