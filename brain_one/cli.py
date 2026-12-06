@@ -138,6 +138,8 @@ COMMANDS
 EXAMPLES
   python -m brain_one
   python -m brain_one new --name mybrain --params 30m --train pretrain --start
+  python -m brain_one status --run mybrain
+  python -m brain_one resume --run mybrain --start
   python -m brain_one train --preset b1-30m --corpus data/brain_one_pretrain.txt
   python -m brain_one bench --weights brain_one_v2.pt --limit 12
   python -m brain_one solve --task "reverse s" --tests "assert f('ab')=='ba'" --name f
