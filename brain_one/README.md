@@ -66,6 +66,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8766/generate `
 |---|---|
 | `new` | scaffold `runs/<name>/` with config, training command, inference and API |
 | `params` | parameter counts for the presets (with the active vocab) |
+| `status` | training status + last validation score of a run or checkpoint |
+| `resume` | continue training from the last checkpoint after a restart |
 | `smoke` | forward/backward/generate sanity check |
 | `train` | train a model; resumable with `--resume`, atomic checkpoints |
 | `solve` | one task through propose -> verify -> repair |
@@ -121,6 +123,27 @@ python -m brain_one train ... --resume
 Checkpoints are written atomically (`*.tmp` then replace) and a `.partial`
 checkpoint is saved every `--save-every` steps. `--val-corpus` is optional but
 recommended: without it, validation is the tail of the training text.
+
+## After a restart
+
+Training stops when the machine restarts. The last saved checkpoint is
+`checkpoints/final.partial.pt` (or `final.pt` if the run finished). Resume with:
+
+```powershell
+python -m brain_one status                 # what exists, last val score
+python -m brain_one resume --run mybrain --start
+```
+
+`resume --run` reads the run's `config.json` (including training
+hyperparameters), finds `final.pt` or `final.partial.pt`, and continues from the
+saved step. It refuses to resume while the old training PID is still alive
+(use `--force` to override). `--dry-run` prints the exact command instead of
+running it. For a standalone checkpoint:
+
+```powershell
+python -m brain_one resume --weights brain_one_v2.pt --preset b1-30m `
+  --corpus data/brain_one_pretrain.txt --val-corpus data/brain_one_val.txt
+```
 
 ## Evaluation
 

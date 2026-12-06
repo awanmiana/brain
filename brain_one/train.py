@@ -98,15 +98,20 @@ def train(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     start = 0
     wp = Path(weights_path)
-    if resume and wp.exists():
-        ck = load_checkpoint(model, wp, device)
+    resume_path = wp
+    if resume and not resume_path.exists():
+        alt = wp.with_name(wp.stem + ".partial" + wp.suffix)
+        if alt.exists():
+            resume_path = alt
+    if resume and resume_path.exists():
+        ck = load_checkpoint(model, resume_path, device)
         if ck.get("optimizer") is not None:
             try:
                 opt.load_state_dict(ck["optimizer"])
             except Exception:
                 pass
         start = int(ck.get("step", 0))
-        log("resumed <- %s at step %d" % (wp, start))
+        log("resumed <- %s at step %d" % (resume_path, start))
 
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: 0.5 * (1 + math.cos(math.pi * min(1.0, (start + s) / max(1, steps))))

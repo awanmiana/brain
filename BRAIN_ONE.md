@@ -16,6 +16,8 @@ python -m brain_one bench       # frozen hidden-test target vs qwen3.5:2b
 python -m brain_one gen-data    # verified records only
 python -m brain_one rft ...     # rejection sampling: keep only verified samples
 python -m brain_one new ...     # scaffold a named run folder
+python -m brain_one status      # training status + last score
+python -m brain_one resume ...  # continue after a restart
 python -m brain_one help        # overview of every command
 ```
 

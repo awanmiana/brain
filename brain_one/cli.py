@@ -120,6 +120,7 @@ COMMANDS
   new               scaffold a named run folder (config, train.ps1, infer.py, api.py)
   params            show parameter counts for the presets
   status            training status + last validation score of a run or checkpoint
+  resume            continue training from the last checkpoint after a restart
   smoke             forward/backward/generate sanity check
   train             train a model (resumable, atomic checkpoints)
   solve             propose -> verify -> repair on one task
@@ -303,6 +304,79 @@ def cmd_selftest(args):
     return 0
 
 
+def cmd_resume(args):
+    """Continue training after a restart: from a run folder or an explicit checkpoint."""
+    import json
+    from pathlib import Path
+
+    run_dir = Path(args.out or "runs") / args.run if args.run else None
+    preset, steps = args.preset, args.steps
+    batch, seq_len, accum = args.batch, args.seq_len, args.accum
+    lr, save_every, val_every = args.lr, args.save_every, args.val_every
+    weights = args.weights
+    corpus, val_corpus, jsonl = args.corpus, args.val_corpus, args.jsonl
+
+    if run_dir:
+        if not (run_dir / "config.json").exists():
+            print("no run at %s" % run_dir)
+            return 1
+        meta = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        t = meta.get("training_args", {})
+        preset = preset or meta.get("preset")
+        steps = steps or t.get("steps")
+        batch = batch or t.get("batch")
+        seq_len = seq_len or t.get("seq_len")
+        accum = accum or t.get("accum")
+        lr = lr or t.get("lr")
+        save_every = save_every or t.get("save_every")
+        val_every = val_every or t.get("val_every")
+        weights = weights or str(run_dir / "checkpoints" / "final.pt")
+        if meta.get("training", "pretrain") == "pretrain":
+            corpus = corpus or "data/brain_one_pretrain.txt"
+            val_corpus = val_corpus or "data/brain_one_val.txt"
+        else:
+            corpus = corpus or "data/brain_one_pretrain.txt"
+            jsonl = jsonl or "data/brain_one_verified.jsonl"
+        pid_file = run_dir / "logs" / "train.pid"
+        if pid_file.exists():
+            pid = pid_file.read_text(encoding="utf-8").strip()
+            if _pid_alive(pid) and not args.force:
+                print("training is still running (PID %s) - stop it first or use --force" % pid)
+                return 1
+
+    preset = preset or DEFAULT_PRESET
+    steps = steps or 4000
+    batch = batch or 8
+    seq_len = seq_len or 512
+    accum = accum or 4
+    lr = lr or 3e-4
+    save_every = save_every or 250
+    val_every = val_every or 250
+    weights = weights or "brain_one_weights.pt"
+
+    argv = ["-m", "brain_one", "train", "--preset", preset,
+            "--steps", str(steps), "--batch", str(batch),
+            "--seq-len", str(seq_len), "--accum", str(accum),
+            "--lr", str(lr), "--save-every", str(save_every),
+            "--val-every", str(val_every), "--weights", weights, "--resume"]
+    if corpus:
+        argv += ["--corpus", corpus]
+    if val_corpus:
+        argv += ["--val-corpus", val_corpus]
+    if jsonl:
+        argv += ["--jsonl", jsonl]
+
+    if args.dry_run or (args.start and run_dir is None):
+        print(" ".join([sys.executable] + argv))
+        return 0
+    if args.start and run_dir:
+        from .wizard import spawn_training
+        spawn_training(argv, run_dir)
+        return 0
+    parsed = build_parser().parse_args(argv[2:])
+    return parsed.fn(parsed)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="brain_one", description="BrainOne - one Brain model, one source.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -400,6 +474,26 @@ def build_parser():
     p.add_argument("--weights", default=None)
     p.add_argument("--log", default=None)
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("resume", help="continue training after a restart")
+    p.add_argument("--run", default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--preset", default=None, choices=list(PRESETS))
+    p.add_argument("--corpus", default=None)
+    p.add_argument("--val-corpus", default=None)
+    p.add_argument("--jsonl", default=None)
+    p.add_argument("--steps", type=int, default=None)
+    p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--seq-len", type=int, default=None)
+    p.add_argument("--accum", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--save-every", type=int, default=None)
+    p.add_argument("--val-every", type=int, default=None)
+    p.add_argument("--weights", default=None)
+    p.add_argument("--start", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_resume)
     return ap
 
 

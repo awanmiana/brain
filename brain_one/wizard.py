@@ -34,6 +34,19 @@ RUNS = ROOT / "runs"
 MODEL_TYPES = ("dense",)
 TRAIN_TYPES = ("pretrain", "sft", "rft")
 
+TRAIN_DEFAULTS = {
+    "batch": 8,
+    "seq_len": 512,
+    "accum": 4,
+    "lr": 3e-4,
+    "save_every": 250,
+    "val_every": 250,
+}
+
+
+def default_steps(train_type):
+    return 4000 if train_type == "pretrain" else 1000
+
 
 def _ask(prompt, default=""):
     try:
@@ -78,7 +91,7 @@ def _param_count(cfg):
     return cfg.vocab_size * d + cfg.layers * (attn + ffn + 2 * d) + d
 
 
-def _config_json(name, preset, train_type):
+def _config_json(name, preset, train_type, steps):
     cfg = BrainOneConfig.from_dict(PRESETS[preset].to_dict())
     cfg.vocab_size = len(load_tokens(VOCAB_PATH))
     return {
@@ -89,6 +102,7 @@ def _config_json(name, preset, train_type):
         "config": cfg.to_dict(),
         "params": _param_count(cfg),
         "vocab": VOCAB_PATH,
+        "training_args": dict(TRAIN_DEFAULTS, steps=steps),
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -104,10 +118,26 @@ def _train_args(preset, train_type, run_dir, steps):
     else:  # rft: start from a checkpoint, train on verified samples
         data = ["--corpus", "data/brain_one_pretrain.txt",
                 "--jsonl", "data/brain_one_verified.jsonl", "--resume"]
+    t = TRAIN_DEFAULTS
     return (["-m", "brain_one", "train", "--preset", preset] + data +
-            ["--steps", str(steps), "--batch", "8", "--seq-len", "512",
-             "--accum", "4", "--lr", "3e-4", "--save-every", "250",
-             "--val-every", "250", "--weights", str(ckpt)])
+            ["--steps", str(steps), "--batch", str(t["batch"]),
+             "--seq-len", str(t["seq_len"]), "--accum", str(t["accum"]),
+             "--lr", str(t["lr"]), "--save-every", str(t["save_every"]),
+             "--val-every", str(t["val_every"]), "--weights", str(ckpt)])
+
+
+def spawn_training(args, run_dir, python_exe=None, log=print):
+    """Start a training command in the background, logging into the run folder."""
+    py = python_exe or sys.executable
+    log_path = run_dir / "logs" / "train.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    with open(log_path, "ab") as fh:
+        p = subprocess.Popen([py] + args, cwd=str(ROOT), stdout=fh,
+                             stderr=subprocess.STDOUT, creationflags=flags)
+    (run_dir / "logs" / "train.pid").write_text(str(p.pid), encoding="utf-8")
+    log("  started training: PID %d -> %s" % (p.pid, log_path))
+    return p.pid
 
 
 README = """# Run `{name}`
@@ -267,13 +297,13 @@ def scaffold(name, params=None, preset=None, model_type="dense", train_type="pre
     if not preset:
         preset = nearest_preset(parse_params(params or "30m"))
     if steps is None:
-        steps = 4000 if train_type == "pretrain" else 1000
+        steps = default_steps(train_type)
 
     run_dir = Path(out_dir or RUNS) / name
     (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
 
-    meta = _config_json(name, preset, train_type)
+    meta = _config_json(name, preset, train_type, steps)
     (run_dir / "config.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     py = python_exe or sys.executable
@@ -302,13 +332,7 @@ def scaffold(name, params=None, preset=None, model_type="dense", train_type="pre
                 log("  warning: CUDA not available in this interpreter - training will use CPU")
         except Exception:
             pass
-        log_path = run_dir / "logs" / "train.log"
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        with open(log_path, "ab") as fh:
-            p = subprocess.Popen([py] + args, cwd=str(ROOT), stdout=fh,
-                                 stderr=subprocess.STDOUT, creationflags=flags)
-        (run_dir / "logs" / "train.pid").write_text(str(p.pid), encoding="utf-8")
-        log("  started training: PID %d -> %s" % (p.pid, log_path))
+        spawn_training(args, run_dir, python_exe=py, log=log)
     return run_dir
 
 
