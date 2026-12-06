@@ -124,7 +124,7 @@ def qwen_generate(prompt, model=QWEN_MODEL, num_predict=256, timeout=120.0):
 
 def qwen_available(model=QWEN_MODEL):
     try:
-        qwen_generate("def f():\n    return 1\n", model=model, num_predict=1, timeout=5.0)
+        qwen_generate("def f():\n    return 1\n", model=model, num_predict=1, timeout=90.0)
         return True, ""
     except Exception as e:
         return False, str(e)
