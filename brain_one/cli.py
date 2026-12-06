@@ -1,0 +1,412 @@
+"""BrainOne CLI - the single entry point.
+
+    python -m brain_one params   [--preset b1-30m]
+    python -m brain_one smoke    [--preset b1-30m]
+    python -m brain_one train    --corpus corpus_teacher.txt --steps 200
+    python -m brain_one solve    --task "..." --tests "assert f(2)==4" --name f
+    python -m brain_one bench    [--limit 12] [--no-qwen]
+    python -m brain_one gen-data [--out data/...jsonl]
+    python -m brain_one rft      --weights brain_one_weights.pt --k 8
+    python -m brain_one check-refs
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+import torch
+
+from bpe_tokenizer import Vocab, load_tokens
+
+from .config import DEFAULT_PRESET, PRESETS, VOCAB_PATH, BrainOneConfig
+from .data_engine import DEFAULT_OUT, build_verified, rejection_sample
+from .loop import solve as solve_loop
+from .model import BrainOne
+from .target import check_refs, run_bench
+from .train import load_checkpoint, train as train_fn
+
+
+def _cfg(args):
+    cfg = BrainOneConfig.from_dict(PRESETS[args.preset].to_dict())
+    cfg.vocab_size = len(load_tokens(VOCAB_PATH))
+    return cfg
+
+
+def _load(args, weights=None, device=None):
+    from pathlib import Path as _Path
+    cfg = _cfg(args)
+    model = BrainOne(cfg)
+    w = weights or getattr(args, "weights", None)
+    if w and _Path(w).exists():
+        load_checkpoint(model, w, device or "cpu")
+    elif w:
+        print("[brain_one] no checkpoint at %s - using random init" % w)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device).eval()
+    return model, Vocab(load_tokens(VOCAB_PATH)), device
+
+
+def cmd_params(args):
+    for name in ([args.preset] if args.preset else list(PRESETS)):
+        cfg = BrainOneConfig.from_dict(PRESETS[name].to_dict())
+        cfg.vocab_size = len(load_tokens(VOCAB_PATH))
+        model = BrainOne(cfg)
+        print("%-8s %12s params  d=%d L=%d H=%d KV=%d ffn=%d" % (
+            name, format(model.n_params(), ","), cfg.d, cfg.layers,
+            cfg.heads, cfg.kv_heads, cfg.ffn))
+    return 0
+
+
+def cmd_smoke(args):
+    model, vocab, device = _load(args, device="cpu")
+    cfg = model.cfg
+    print("params=%s device=%s vocab=%d" % (format(model.n_params(), ","), device, cfg.vocab_size))
+    x = torch.randint(0, cfg.vocab_size, (2, 32))
+    y = torch.randint(0, cfg.vocab_size, (2, 32))
+    logits, loss = model(x, y)
+    loss.backward()
+    grad = sum(float(p.grad.abs().sum()) for p in model.parameters() if p.grad is not None)
+    print("logits=%s loss=%.4f grad_sum=%.3f" % (tuple(logits.shape), float(loss), grad))
+    ids = vocab.encode("def add(a, b):\n    return ")
+    out = model.generate(ids, n=8, temperature=0.0)
+    print("sample:", repr(vocab.decode(out)))
+    assert torch.isfinite(loss) and grad > 0
+    print("SMOKE OK")
+    return 0
+
+
+def cmd_train(args):
+    cfg = _cfg(args)
+    train_fn(cfg, corpus_paths=args.corpus.split(",") if args.corpus else None,
+             val_corpus_paths=args.val_corpus.split(",") if args.val_corpus else None,
+             jsonl_path=args.jsonl, steps=args.steps, batch=args.batch,
+             seq_len=args.seq_len, accum=args.accum, lr=args.lr,
+             device=args.device, weights_path=args.weights,
+             resume=args.resume, save_every=args.save_every,
+             val_every=args.val_every, seed=args.seed)
+    return 0
+
+
+def cmd_build_corpus(args):
+    from .corpus import build_mixed_corpus
+    build_mixed_corpus(args.out, args.val_out, max_dup=args.max_dup)
+    return 0
+
+
+def cmd_train_tokenizer(args):
+    from .tokenizer import train_tokenizer
+    train_tokenizer(args.corpus.split(","), vocab_size=args.vocab_size, out=args.out)
+    return 0
+
+
+def cmd_new(args):
+    from .wizard import scaffold
+    scaffold(args.name, params=args.params, preset=args.preset,
+             model_type=args.model_type, train_type=args.train,
+             steps=args.steps, out_dir=args.out, python_exe=args.python,
+             start=args.start)
+    return 0
+
+
+HELP_TEXT = """BrainOne - one Brain model, one source.
+
+USAGE
+  python -m brain_one                 open the setup menu (no args)
+  python -m brain_one help            this overview
+  python -m brain_one <command> -h    detailed help for one command
+
+COMMANDS
+  new               scaffold a named run folder (config, train.ps1, infer.py, api.py)
+  params            show parameter counts for the presets
+  status            training status + last validation score of a run or checkpoint
+  smoke             forward/backward/generate sanity check
+  train             train a model (resumable, atomic checkpoints)
+  solve             propose -> verify -> repair on one task
+  bench             frozen hidden-test target vs Qwen3.5-2B
+  gen-data          write verified training records
+  rft               rejection sampling: keep only verified samples
+  build-corpus      build the mixed, deduplicated corpus + source-held-out val
+  train-tokenizer   train the 8K byte-level BPE
+  check-refs        verify the frozen benchmark references
+  selftest          run the internal checks
+
+EXAMPLES
+  python -m brain_one
+  python -m brain_one new --name mybrain --params 30m --train pretrain --start
+  python -m brain_one train --preset b1-30m --corpus data/brain_one_pretrain.txt
+  python -m brain_one bench --weights brain_one_v2.pt --limit 12
+  python -m brain_one solve --task "reverse s" --tests "assert f('ab')=='ba'" --name f
+
+DOCS
+  brain_one/README.md   command reference
+  BRAIN_ONE.md          design decisions and phase status
+"""
+
+
+def cmd_help(args):
+    print(HELP_TEXT)
+    return 0
+
+
+def _last_val(log_path):
+    import re
+    from pathlib import Path
+    p = Path(log_path)
+    if not p.exists():
+        return ""
+    last = ""
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "[val]" in line:
+            last = line.strip()
+    return last
+
+
+def _pid_alive(pid):
+    try:
+        import os
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def cmd_status(args):
+    from pathlib import Path
+
+    def checkpoint(path):
+        path = Path(path)
+        if not path.exists() and path.with_name(path.stem + ".partial" + path.suffix).exists():
+            path = path.with_name(path.stem + ".partial" + path.suffix)
+        if not path.exists():
+            return None
+        info = {"path": path, "mb": path.stat().st_size / 1e6,
+                "mtime": path.stat().st_mtime, "step": "?"}
+        try:
+            ck = torch.load(path, map_location="cpu", weights_only=False)
+            info["step"] = ck.get("step", "?")
+            info["config"] = ck.get("config", {})
+        except Exception:
+            pass
+        return info
+
+    def show(label, ck):
+        if not ck:
+            print("  %-10s none" % label)
+            return
+        import time
+        print("  %-10s step=%-6s %6.1f MB  %s" % (
+            label, ck["step"], ck["mb"],
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(ck["mtime"]))))
+
+    if args.weights:
+        print("model: %s" % args.weights)
+        show("checkpoint", checkpoint(args.weights))
+        if args.log:
+            print("  last val:  %s" % (_last_val(args.log) or "none"))
+        return 0
+
+    base = Path(args.out or "runs")
+    runs = [base / args.run] if args.run else (
+        sorted([p for p in base.iterdir() if p.is_dir()]) if base.exists() else [])
+    if not runs:
+        print("no runs in %s - create one with: python -m brain_one new --name <name>" % base)
+        return 1
+    for run in runs:
+        print("run: %s" % run.name)
+        cfg_path = run / "config.json"
+        if cfg_path.exists():
+            import json
+            meta = json.loads(cfg_path.read_text(encoding="utf-8"))
+            print("  config:     preset=%s params=%s training=%s" % (
+                meta.get("preset"), format(meta.get("params", 0), ","), meta.get("training")))
+        show("final", checkpoint(run / "checkpoints" / "final.pt"))
+        show("partial", checkpoint(run / "checkpoints" / "final.partial.pt"))
+        pid_file = run / "logs" / "train.pid"
+        if pid_file.exists():
+            pid = pid_file.read_text(encoding="utf-8").strip()
+            print("  training:   %s (PID %s)" % ("RUNNING" if _pid_alive(pid) else "not running", pid))
+        print("  last val:   %s" % (_last_val(run / "logs" / "train.log") or "none"))
+    return 0
+
+
+def cmd_solve(args):
+    model, vocab, device = _load(args)
+    r = solve_loop(args.task, args.name, args.tests, model, vocab,
+                   n=args.n, rounds=args.rounds, device=device)
+    print("ok=%s attempts=%d rounds=%d seconds=%.1f" % (
+        r["ok"], r["attempts"], r["rounds"], r["seconds"]))
+    if r["code"]:
+        print(r["code"])
+    return 0 if r["ok"] else 1
+
+
+def cmd_bench(args):
+    from pathlib import Path as _Path
+    model = vocab = None
+    if not args.no_brain:
+        if _Path(args.weights).exists():
+            model, vocab, _ = _load(args, device=args.device)
+        else:
+            print("[bench] no checkpoint at %s - skipping brain conditions" % args.weights)
+    if args.no_qwen:
+        import brain_one.target as t
+        t.qwen_available = lambda *a, **k: (False, "disabled by --no-qwen")
+    run_bench(model=model, vocab=vocab, qwen_model=args.qwen_model,
+              limit=args.limit, brain_n=args.n, brain_rounds=args.rounds,
+              device=args.device, out_json=args.out)
+    return 0
+
+
+def cmd_gen_data(args):
+    n, path = build_verified(out=args.out, variants=args.variants,
+                             teacher_corpus=args.teacher_corpus)
+    print("wrote %d verified records -> %s" % (n, path))
+    return 0
+
+
+def cmd_rft(args):
+    model, vocab, device = _load(args)
+    (n, path), tried = rejection_sample(model, vocab, out=args.out, k=args.k,
+                                       variants=args.variants, device=device)
+    print("kept %d/%d sampled completions -> %s" % (n, tried, path))
+    return 0
+
+
+def cmd_check_refs(args):
+    n = check_refs()
+    print("references OK: %d tasks" % n)
+    return 0
+
+
+def cmd_selftest(args):
+    from .specs import TRAIN_SPECS
+    from .verify import safe_verify
+
+    n = check_refs()
+    print("[ok] target references: %d" % n)
+    print("[ok] training specs: %d (disjoint from target suite)" % len(TRAIN_SPECS))
+    assert safe_verify("def f(x):\n    return x + 1", "assert f(1) == 2")
+    assert not safe_verify("def f(x):\n    return x + 1", "assert f(1) == 3")
+    assert not safe_verify("import os\ndef f():\n    return 1", "assert f() == 1")
+    print("[ok] verifier accepts correct / rejects wrong / blocks imports")
+    cfg = BrainOneConfig.from_dict(PRESETS["b1-11m"].to_dict())
+    cfg.vocab_size = len(load_tokens(VOCAB_PATH))
+    model = BrainOne(cfg)
+    x = torch.randint(0, cfg.vocab_size, (1, 16))
+    y = torch.randint(0, cfg.vocab_size, (1, 16))
+    _, loss = model(x, y)
+    loss.backward()
+    assert torch.isfinite(loss)
+    print("[ok] forward/backward: %s params, loss=%.3f" % (format(model.n_params(), ","), float(loss)))
+    print("SELFTEST OK")
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="brain_one", description="BrainOne - one Brain model, one source.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, preset=True):
+        if preset:
+            p.add_argument("--preset", default=DEFAULT_PRESET, choices=list(PRESETS))
+        p.add_argument("--weights", default="brain_one_weights.pt")
+        p.add_argument("--device", default=None)
+
+    p = sub.add_parser("params"); common(p, False)
+    p.add_argument("--preset", default=None, choices=list(PRESETS))
+    p.set_defaults(fn=cmd_params)
+
+    p = sub.add_parser("smoke"); common(p); p.set_defaults(fn=cmd_smoke)
+
+    p = sub.add_parser("train"); common(p)
+    p.add_argument("--corpus", default="corpus_teacher.txt")
+    p.add_argument("--val-corpus", default=None)
+    p.add_argument("--jsonl", default=None)
+    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--batch", type=int, default=2)
+    p.add_argument("--seq-len", type=int, default=256)
+    p.add_argument("--accum", type=int, default=1)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--save-every", type=int, default=100)
+    p.add_argument("--val-every", type=int, default=50)
+    p.add_argument("--seed", type=int, default=20261206)
+    p.set_defaults(fn=cmd_train)
+
+    p = sub.add_parser("solve"); common(p)
+    p.add_argument("--task", required=True)
+    p.add_argument("--tests", required=True)
+    p.add_argument("--name", default="solution")
+    p.add_argument("--n", type=int, default=8)
+    p.add_argument("--rounds", type=int, default=2)
+    p.set_defaults(fn=cmd_solve)
+
+    p = sub.add_parser("bench"); common(p)
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--qwen-model", default="qwen3.5:2b")
+    p.add_argument("--no-qwen", action="store_true")
+    p.add_argument("--no-brain", action="store_true")
+    p.add_argument("--n", type=int, default=8)
+    p.add_argument("--rounds", type=int, default=2)
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("gen-data"); common(p, False)
+    p.add_argument("--out", default=str(DEFAULT_OUT))
+    p.add_argument("--variants", type=int, default=8)
+    p.add_argument("--teacher-corpus", default="corpus_teacher.txt")
+    p.set_defaults(fn=cmd_gen_data)
+
+    p = sub.add_parser("rft"); common(p)
+    p.add_argument("--out", default=str(DEFAULT_OUT))
+    p.add_argument("--k", type=int, default=8)
+    p.add_argument("--variants", type=int, default=1)
+    p.set_defaults(fn=cmd_rft)
+
+    p = sub.add_parser("check-refs"); p.set_defaults(fn=cmd_check_refs)
+    p = sub.add_parser("selftest"); p.set_defaults(fn=cmd_selftest)
+
+    p = sub.add_parser("build-corpus")
+    p.add_argument("--out", default="data/brain_one_pretrain.txt")
+    p.add_argument("--val-out", default="data/brain_one_val.txt")
+    p.add_argument("--max-dup", type=int, default=6)
+    p.set_defaults(fn=cmd_build_corpus)
+
+    p = sub.add_parser("train-tokenizer")
+    p.add_argument("--corpus", default="data/brain_one_pretrain.txt")
+    p.add_argument("--vocab-size", type=int, default=8192)
+    p.add_argument("--out", default="brain_one_vocab.json")
+    p.set_defaults(fn=cmd_train_tokenizer)
+
+    p = sub.add_parser("new", help="scaffold a named run (menu when run with no args)")
+    p.add_argument("--name", required=True)
+    p.add_argument("--params", default="30m")
+    p.add_argument("--preset", default=None, choices=list(PRESETS))
+    p.add_argument("--model-type", default="dense")
+    p.add_argument("--train", default="pretrain", choices=["pretrain", "sft", "rft"])
+    p.add_argument("--steps", type=int, default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--python", default=None)
+    p.add_argument("--start", action="store_true")
+    p.set_defaults(fn=cmd_new)
+
+    p = sub.add_parser("help", help="overview of every command")
+    p.set_defaults(fn=cmd_help)
+
+    p = sub.add_parser("status", help="training status and last score")
+    p.add_argument("--run", default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--weights", default=None)
+    p.add_argument("--log", default=None)
+    p.set_defaults(fn=cmd_status)
+    return ap
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        from .wizard import menu
+        return menu()
+    args = build_parser().parse_args(argv)
+    return args.fn(args)

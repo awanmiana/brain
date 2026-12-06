@@ -19,7 +19,8 @@ server = ["huggingface_hub>=0.24"]
 
 [project.scripts]
 brain11 = "brain11.cli:main"
+brain-one = "brain_one.cli:main"
 
 [tool.setuptools]
-packages = ["brain11"]
+packages = ["brain11", "brain_one"]
 # top-level brain11_* modules are imported from source (CLI inserts repo root on sys.path)

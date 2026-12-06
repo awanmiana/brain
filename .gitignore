@@ -34,3 +34,7 @@ brain11_navigate.jsonl
 *.egg-info/
 build/
 dist/
+
+# ---- BrainOne run artifacts (scaffolded by `python -m brain_one new`) ----
+runs/*/checkpoints/
+runs/*/logs/
